@@ -699,7 +699,8 @@ class JinaBertForMaskedLM(JaxModule, LoadableWithIterator):
                 if name.startswith("cls.") or name.startswith("pooler."):
                     continue
                 # Sequence-classification head (subclass): kept in float32.
-                if name.startswith("classifier."):
+                if (name.startswith("classifier.")
+                        or name.startswith("classifier_hidden.")):
                     yield name, weight.float()
                     continue
                 yield name, weight.to(torch_dtype)
@@ -710,20 +711,56 @@ class JinaBertForMaskedLM(JaxModule, LoadableWithIterator):
         return loaded
 
 
+class JinaBertClassifierHiddenLayer(JaxModule):
+    """One MLP hidden stage: Linear -> LayerNorm (ReLU applied in pooling)."""
+
+    def __init__(self, in_features: int, out_features: int,
+                 layer_norm_eps: float, rng: nnx.Rngs, prefix: str) -> None:
+        self.linear = JaxLinear(
+            in_features,
+            out_features,
+            use_bias=True,
+            dtype=jnp.float32,
+            kernel_init=nnx.with_partitioning(init_fn, (None, None)),
+            bias_init=nnx.with_partitioning(init_fn, (None, )),
+            rngs=rng,
+            prefix=f"{prefix}.linear",
+        )
+        # Explicit (1, 0) transpose so square matrices (e.g. 512x512) always
+        # transpose from HF [out, in] to JAX [in, out].
+        _set_weight_loader(self.linear.weight,
+                           f"{prefix}.linear.weight",
+                           permute_dims=(1, 0))
+        self.layer_norm = JaxLayerNorm(
+            num_features=out_features,
+            epsilon=layer_norm_eps,
+            dtype=jnp.float32,
+            rngs=rng,
+        )
+
+
 class JinaBertForSequenceClassification(JinaBertForMaskedLM):
-    """JinaBert + mean pooling + linear head ("...ForSequenceClassification").
+    """JinaBert + mean pooling + linear or MLP head.
+
+    Implements `JinaBertForSequenceClassification`.
 
     Serve with `--runner pooling --convert classify` (required: vLLM resolves
     `--convert auto` to "none" for registered pooling architectures):
     `/classify` returns activated scores (sigmoid for 1 label, softmax
-    otherwise) of `classifier(mean_pool(hidden))`. The head is
-    `classifier.weight` [num_labels, hidden] / `classifier.bias` [num_labels]
-    in the checkpoint, kept in float32 and applied at HIGHEST matmul
-    precision whatever the encoder dtype, so scores near a decision threshold
-    match the PyTorch reference. With device pooling (default) the mean
-    pooling, head and activation are computed on the TPU (fused into the model
-    step for <= FUSED_POOLING_MAX_REQS requests), and only
-    [num_requests, num_labels] is copied to the host.
+    otherwise) of `classifier(mean_pool(hidden))`.
+
+    By default (`cls_hidden_dims` unset/empty), the head is a single linear
+    layer (`classifier.weight` [num_labels, hidden] / `classifier.bias`
+    [num_labels]). When `hf_config.cls_hidden_dims` is set (e.g. `[512, 256]`),
+    each hidden dimension runs `Linear -> LayerNorm(eps) -> ReLU`
+    (`classifier_hidden.{i}.{linear,layer_norm}.{weight,bias}`) before the
+    final `classifier` projection (`[num_labels, last_hidden_dim]`). All head
+    weights are kept in float32 and applied at HIGHEST matmul precision
+    whatever the encoder dtype, so scores near a decision threshold match the
+    PyTorch reference. With device pooling (default) the mean pooling, head
+    and activation are computed on the TPU (fused into the model step for
+    <= FUSED_POOLING_MAX_REQS requests), and only [num_requests, num_labels]
+    is copied to the host.
     """
 
     supports_device_classifier = True
@@ -733,18 +770,57 @@ class JinaBertForSequenceClassification(JinaBertForMaskedLM):
         super().__init__(vllm_config, rng_key, mesh)
         config = vllm_config.model_config.hf_config
         self.num_labels = int(getattr(config, "num_labels", 2))
+        raw_hidden_dims = getattr(config, "cls_hidden_dims", None) or ()
+        self.cls_hidden_dims: Tuple[int, ...] = tuple(
+            int(d) for d in raw_hidden_dims)
+        if any(d <= 0 for d in self.cls_hidden_dims):
+            raise ValueError(
+                f"cls_hidden_dims entries must be positive, got "
+                f"{self.cls_hidden_dims}")
+        self.classifier_layer_norm_eps: float = float(
+            getattr(config, "classifier_layer_norm_eps", 1e-5))
+
+        rng = nnx.Rngs(rng_key)
+        hidden_modules = []
+        prev_dim = int(config.hidden_size)
+        for i, hidden_dim in enumerate(self.cls_hidden_dims):
+            hidden_modules.append(
+                JinaBertClassifierHiddenLayer(
+                    prev_dim,
+                    hidden_dim,
+                    self.classifier_layer_norm_eps,
+                    rng,
+                    prefix=f"classifier_hidden.{i}",
+                ))
+            prev_dim = hidden_dim
+        self.classifier_hidden = JaxModuleList(hidden_modules)
+
         self.classifier = JaxLinear(
-            config.hidden_size,
+            prev_dim,
             self.num_labels,
             use_bias=True,
             dtype=jnp.float32,
             kernel_init=nnx.with_partitioning(init_fn, (None, None)),
             bias_init=nnx.with_partitioning(init_fn, (None, )),
-            rngs=nnx.Rngs(rng_key),
+            rngs=rng,
             prefix="classifier",
         )
+        _set_weight_loader(self.classifier.weight,
+                           "classifier.weight",
+                           permute_dims=(1, 0))
 
     def classifier_params(self) -> Tuple[jax.Array, jax.Array]:
-        """(kernel [hidden, num_labels], bias [num_labels]) as float32."""
-        return (self.classifier.weight.value.astype(jnp.float32),
-                self.classifier.bias.value.astype(jnp.float32))
+        """Final linear (kernel [in_dim, num_labels], bias [num_labels]) f32."""
+        return (self.classifier.weight[...].astype(jnp.float32),
+                self.classifier.bias[...].astype(jnp.float32))
+
+    def classifier_hidden_layers(
+        self,
+    ) -> Tuple[Tuple[jax.Array, jax.Array, jax.Array, jax.Array], ...]:
+        """Hidden MLP stages as float32 `(kernel, bias, ln_weight, ln_bias)`."""
+        return tuple((
+            layer.linear.weight[...].astype(jnp.float32),
+            layer.linear.bias[...].astype(jnp.float32),
+            layer.layer_norm.weight[...].astype(jnp.float32),
+            layer.layer_norm.bias[...].astype(jnp.float32),
+        ) for layer in self.classifier_hidden)

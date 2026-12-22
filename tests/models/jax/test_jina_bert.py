@@ -195,6 +195,98 @@ def test_sequence_classification_load_weights_and_classifier_params(rng, mesh):
                                bias_hf.to(torch.float16).float().numpy(),
                                rtol=0,
                                atol=1e-6)
+    assert model.classifier_hidden_layers() == ()
+
+
+def test_sequence_classification_mlp_load_weights_and_params(rng, mesh):
+    """JinaBertForSequenceClassification with cls_hidden_dims=[32, 16] loads
+    square and rectangular MLP weights in float32 with exact (out, in)->(in, out)
+    transposition even when the encoder dtype is bfloat16."""
+    hidden_size = 32
+    cls_hidden_dims = [32, 16]  # First layer is square (32x32) to catch transpose bugs.
+    num_labels = 2
+    hf_config = types.SimpleNamespace(
+        vocab_size=64,
+        hidden_size=hidden_size,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=64,
+        type_vocab_size=2,
+        layer_norm_eps=1e-12,
+        num_labels=num_labels,
+        cls_hidden_dims=cls_hidden_dims,
+        classifier_layer_norm_eps=1e-5,
+    )
+    cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_config=hf_config,
+            dtype=jnp.bfloat16,
+            max_model_len=128,
+        ),
+        scheduler_config=types.SimpleNamespace(max_num_batched_tokens=128),
+        quant_config=None,
+    )
+
+    with jax.set_mesh(mesh):
+        model = JinaBertForSequenceClassification(cfg, rng, mesh)
+
+    assert model.cls_hidden_dims == (32, 16)
+    assert model.classifier_layer_norm_eps == 1e-5
+
+    # Non-symmetric matrices so any missed transpose on 32x32 fails immediately.
+    w0 = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32) * 0.001 - 0.5
+    b0 = torch.linspace(-0.3, 0.3, 32, dtype=torch.float32)
+    ln0_w = torch.linspace(0.8, 1.2, 32, dtype=torch.float32)
+    ln0_b = torch.linspace(-0.1, 0.1, 32, dtype=torch.float32)
+
+    w1 = torch.arange(16 * 32, dtype=torch.float32).reshape(16, 32) * 0.002 - 0.4
+    b1 = torch.linspace(-0.2, 0.2, 16, dtype=torch.float32)
+    ln1_w = torch.linspace(0.9, 1.1, 16, dtype=torch.float32)
+    ln1_b = torch.linspace(-0.05, 0.05, 16, dtype=torch.float32)
+
+    w_out = torch.arange(2 * 16, dtype=torch.float32).reshape(2, 16) * 0.05 - 0.7
+    b_out = torch.tensor([-0.15, 0.42], dtype=torch.float32)
+
+    loaded = model.load_weights([
+        ("classifier_hidden.0.linear.weight", w0.to(torch.float16)),
+        ("classifier_hidden.0.linear.bias", b0.to(torch.float16)),
+        ("classifier_hidden.0.layer_norm.weight", ln0_w.to(torch.float16)),
+        ("classifier_hidden.0.layer_norm.bias", ln0_b.to(torch.float16)),
+        ("classifier_hidden.1.linear.weight", w1.to(torch.float16)),
+        ("classifier_hidden.1.linear.bias", b1.to(torch.float16)),
+        ("classifier_hidden.1.layer_norm.weight", ln1_w.to(torch.float16)),
+        ("classifier_hidden.1.layer_norm.bias", ln1_b.to(torch.float16)),
+        ("classifier.weight", w_out.to(torch.float16)),
+        ("classifier.bias", b_out.to(torch.float16)),
+    ])
+    for name in (
+        "classifier_hidden.0.linear.weight",
+        "classifier_hidden.0.layer_norm.weight",
+        "classifier_hidden.1.linear.weight",
+        "classifier_hidden.1.layer_norm.bias",
+        "classifier.weight",
+        "classifier.bias",
+    ):
+        assert name in loaded
+
+    hidden_layers = model.classifier_hidden_layers()
+    assert len(hidden_layers) == 2
+    k0, hb0, gln0_w, gln0_b = hidden_layers[0]
+    k1, hb1, gln1_w, gln1_b = hidden_layers[1]
+    k_out, hb_out = model.classifier_params()
+
+    for arr in (k0, hb0, gln0_w, gln0_b, k1, hb1, gln1_w, gln1_b, k_out, hb_out):
+        assert arr.dtype == jnp.float32
+
+    assert k0.shape == (32, 32)
+    assert k1.shape == (32, 16)
+    assert k_out.shape == (16, 2)
+    np.testing.assert_allclose(np.asarray(k0), w0.to(torch.float16).float().numpy().T, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gln0_w), ln0_w.to(torch.float16).float().numpy(), rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(k1), w1.to(torch.float16).float().numpy().T, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(gln1_b), ln1_b.to(torch.float16).float().numpy(), rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(k_out), w_out.to(torch.float16).float().numpy().T, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(hb_out), b_out.to(torch.float16).float().numpy(), rtol=0, atol=1e-6)
 
 
 class TestJinaBert:

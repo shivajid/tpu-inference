@@ -221,3 +221,93 @@ def test_single_label_classifier_uses_sigmoid_matching_cpu_pooler(
     assert got_fused is not None and len(got_fused) == len(want)
     for g, w in zip(got_fused, want):
         torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
+
+def _mlp_head(seed=11, hidden_dims=(HIDDEN, 32), num_labels=LABELS, eps=1e-5):
+    rng = np.random.default_rng(seed)
+    jax_hidden = []
+    torch_modules = []
+    prev_dim = HIDDEN
+    for hdim in hidden_dims:
+        k = rng.standard_normal((prev_dim, hdim)).astype(np.float32) * 0.25
+        b = rng.standard_normal((hdim, )).astype(np.float32) * 0.1
+        lw = (1.0 + rng.standard_normal((hdim, )).astype(np.float32) * 0.1)
+        lb = rng.standard_normal((hdim, )).astype(np.float32) * 0.1
+        lin = torch.nn.Linear(prev_dim, hdim)
+        ln = torch.nn.LayerNorm(hdim, eps=eps)
+        with torch.no_grad():
+            lin.weight.copy_(torch.from_numpy(k.T.copy()))
+            lin.bias.copy_(torch.from_numpy(b))
+            ln.weight.copy_(torch.from_numpy(lw))
+            ln.bias.copy_(torch.from_numpy(lb))
+        torch_modules.extend([lin, ln, torch.nn.ReLU()])
+        jax_hidden.append((jnp.asarray(k), jnp.asarray(b), jnp.asarray(lw),
+                           jnp.asarray(lb)))
+        prev_dim = hdim
+    out_k = rng.standard_normal((prev_dim, num_labels)).astype(np.float32) * 0.3
+    out_b = rng.standard_normal((num_labels, )).astype(np.float32) * 0.2
+    out_lin = torch.nn.Linear(prev_dim, num_labels)
+    with torch.no_grad():
+        out_lin.weight.copy_(torch.from_numpy(out_k.T.copy()))
+        out_lin.bias.copy_(torch.from_numpy(out_b))
+    torch_modules.append(out_lin)
+    seq = torch.nn.Sequential(*torch_modules).eval()
+    return (jnp.asarray(out_k), jnp.asarray(out_b), tuple(jax_hidden), seq)
+
+
+@pytest.mark.parametrize("lens,num_tokens", CASES)
+@pytest.mark.parametrize("use_activation", [True, False, "mixed"])
+def test_mlp_device_classifier_matches_cpu_pooler(mesh, lens, num_tokens,
+                                                  use_activation):
+    """3-layer MLP (Linear -> LayerNorm -> ReLU x2 -> Linear) matches PyTorch
+    Sequential classifier for both standalone and fused device paths."""
+    eps = 1e-5
+    kernel, bias, hidden_layers, torch_mlp = _mlp_head(eps=eps)
+    act = ([i % 2 == 0 for i in range(len(lens))]
+           if use_activation == "mixed" else use_activation)
+    hidden, nst = _step(lens, num_tokens, seed=21)
+    meta = _metadata(lens, act)
+    want = pool_on_host(_cpu_pooler(torch_mlp), hidden, meta, nst, nst)
+
+    clf = DeviceSeqClassifier.maybe_create(kernel,
+                                           bias,
+                                           mesh,
+                                           256,
+                                           fused_max_reqs=16,
+                                           pooler=_cpu_pooler(torch_mlp),
+                                           hidden_layers=hidden_layers,
+                                           layer_norm_eps=eps)
+    assert clf is not None
+    got = clf(hidden, meta, nst)
+    assert got is not None and len(got) == len(want)
+    for g, w in zip(got, want):
+        assert g.shape == (LABELS, ) and g.dtype == torch.float32
+        torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
+    # Fused path must match standalone and CPU reference.
+    seq_lens = jnp.asarray(np.pad(nst, (0, 16 - len(nst))))
+    aux = list(
+        classify_from_seq_lens(hidden,
+                               seq_lens,
+                               kernel,
+                               bias,
+                               16,
+                               hidden_layers=hidden_layers,
+                               layer_norm_eps=eps))
+    got_fused = clf(hidden, meta, nst, aux_hidden_states=aux)
+    assert got_fused is not None and len(got_fused) == len(want)
+    for g, w in zip(got_fused, want):
+        torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
+
+def test_mlp_device_classifier_precompile(mesh):
+    kernel, bias, hidden_layers, _ = _mlp_head()
+    clf = DeviceSeqClassifier.maybe_create(kernel,
+                                           bias,
+                                           mesh,
+                                           64,
+                                           fused_max_reqs=16,
+                                           hidden_layers=hidden_layers)
+    assert clf is not None
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    clf.precompile([16, 64], HIDDEN, jnp.float32, sharding)

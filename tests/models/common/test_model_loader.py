@@ -912,6 +912,156 @@ class TestGetModel:
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
 
+    def test_get_flax_model_fused_mlp_seq_classifier_matches_cpu_pooler(
+            self, vllm_config, rng, mesh, monkeypatch):
+        """get_flax_model must wire MLP hidden layers into both
+        DeviceSeqClassifier + fused aux_hidden_states and _build_seq_cls_pooler."""
+        from flax import nnx
+        from vllm.config import PoolerConfig, SchedulerConfig
+        from vllm.pooling_params import PoolingParams
+        from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+
+        from tpu_inference.layers.common.attention_metadata import \
+            AttentionMetadata
+        from tpu_inference.models.common.pooling import (DeviceSeqClassifier,
+                                                         pool_on_host)
+
+        hidden_size = 8
+        h1_dim = 8
+        h2_dim = 4
+        num_labels = 2
+        rng_np = np.random.default_rng(29)
+        embed_table_np = rng_np.standard_normal(
+            (32, hidden_size)).astype(np.float32)
+        k0_np = rng_np.standard_normal((hidden_size, h1_dim)).astype(np.float32) * 0.3
+        b0_np = rng_np.standard_normal((h1_dim, )).astype(np.float32) * 0.1
+        lw0_np = 1.0 + rng_np.standard_normal((h1_dim, )).astype(np.float32) * 0.1
+        lb0_np = rng_np.standard_normal((h1_dim, )).astype(np.float32) * 0.1
+        k1_np = rng_np.standard_normal((h1_dim, h2_dim)).astype(np.float32) * 0.3
+        b1_np = rng_np.standard_normal((h2_dim, )).astype(np.float32) * 0.1
+        lw1_np = 1.0 + rng_np.standard_normal((h2_dim, )).astype(np.float32) * 0.1
+        lb1_np = rng_np.standard_normal((h2_dim, )).astype(np.float32) * 0.1
+        ko_np = rng_np.standard_normal((h2_dim, num_labels)).astype(np.float32) * 0.4
+        bo_np = np.array([-0.2, 0.35], dtype=np.float32)
+
+        class DummyMlpSeqClsModel(nnx.Module):
+            _self_manages_sharding = True
+            is_pooling_model = True
+            supports_device_classifier = True
+            classifier_layer_norm_eps = 1e-5
+
+            def __init__(self, vllm_config, rng, mesh):
+                self.embed = nnx.Param(jnp.asarray(embed_table_np))
+                self.k0 = nnx.Param(jnp.asarray(k0_np))
+                self.b0 = nnx.Param(jnp.asarray(b0_np))
+                self.lw0 = nnx.Param(jnp.asarray(lw0_np))
+                self.lb0 = nnx.Param(jnp.asarray(lb0_np))
+                self.k1 = nnx.Param(jnp.asarray(k1_np))
+                self.b1 = nnx.Param(jnp.asarray(b1_np))
+                self.lw1 = nnx.Param(jnp.asarray(lw1_np))
+                self.lb1 = nnx.Param(jnp.asarray(lb1_np))
+                self.ko = nnx.Param(jnp.asarray(ko_np))
+                self.bo = nnx.Param(jnp.asarray(bo_np))
+
+            def classifier_params(self):
+                return (self.ko[...].astype(jnp.float32),
+                        self.bo[...].astype(jnp.float32))
+
+            def classifier_hidden_layers(self):
+                return (
+                    (self.k0[...], self.b0[...], self.lw0[...], self.lb0[...]),
+                    (self.k1[...], self.b1[...], self.lw1[...], self.lb1[...]),
+                )
+
+            def __call__(self, kv_caches, input_ids, attention_metadata, *args,
+                         **kwargs):
+                hidden = self.embed[...][input_ids]
+                return kv_caches, hidden, [], None
+
+        vllm_config.load_config.load_format = "dummy"
+        vllm_config.model_config.dtype = jnp.float32
+        vllm_config.model_config.runner_type = "pooling"
+        vllm_config.model_config.convert_type = "classify"
+        vllm_config.model_config.pooler_config = PoolerConfig(
+            seq_pooling_type="MEAN", tok_pooling_type="ALL")
+        vllm_config.scheduler_config = SchedulerConfig(
+            max_num_seqs=16, max_model_len=128, is_encoder_decoder=False)
+
+        monkeypatch.setenv("JINA_BERT_DEVICE_POOLING", "1")
+        monkeypatch.setenv("JINA_BERT_FUSED_POOLING", "1")
+
+        with jax.set_mesh(mesh), set_current_vllm_config(vllm_config), patch(
+                "tpu_inference.models.common.model_loader._get_model_architecture",
+                return_value=DummyMlpSeqClsModel
+        ), patch(
+                "tpu_inference.models.common.model_loader.maybe_create_mm_encoder_jit_manager",
+                return_value=None
+        ), patch(
+                "tpu_inference.models.common.model_loader.get_step_fn_compiler_options",
+                return_value={}):
+            iface = model_loader.get_flax_model(vllm_config,
+                                                rng,
+                                                mesh,
+                                                is_draft_model=False)
+
+        clf = getattr(iface.pooler_fn, "device_mean_pooler", None)
+        assert isinstance(clf, DeviceSeqClassifier)
+        assert len(clf.hidden_layers) == 2
+
+        lens = [5, 7]
+        token_ids = np.array([1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16] +
+                             [0] * 4,
+                             dtype=np.int32)
+        seq_lens_padded = np.zeros((16, ), dtype=np.int32)
+        seq_lens_padded[:2] = lens
+        attn_metadata = AttentionMetadata(
+            input_positions=jnp.zeros((16, ), dtype=jnp.int32),
+            block_tables=jnp.zeros((16, ), dtype=jnp.int32),
+            seq_lens=jnp.asarray(seq_lens_padded),
+            query_start_loc=jnp.array([0, 5, 12] + [12] * 14, dtype=jnp.int32),
+            request_distribution=jnp.array([0, 0, 2], dtype=jnp.int32),
+        )
+
+        with jax.set_mesh(mesh):
+            _, hidden_states, aux_hidden_states, _ = iface.model_fn(
+                iface.state_leaves,
+                [],
+                jnp.asarray(token_ids),
+                attn_metadata,
+                None,
+                jnp.zeros((16, ), dtype=jnp.int32),
+                (),
+                None,
+                None,
+                True,
+                True,
+            )
+
+        with set_current_vllm_config(vllm_config):
+            cpu_pooler = model_loader._build_seq_cls_pooler(
+                vllm_config.model_config.pooler_config, iface.model)
+        nst = np.array(lens, dtype=np.int32)
+        for use_activation in (True, False):
+            meta = PoolingMetadata(
+                prompt_lens=torch.from_numpy(nst),
+                prompt_token_ids=None,
+                prompt_token_ids_cpu=None,
+                pooling_params=[
+                    PoolingParams(task="classify",
+                                  use_activation=use_activation) for _ in lens
+                ],
+                pooling_states=[PoolingStates() for _ in lens],
+            )
+            got = iface.pooler_fn(hidden_states,
+                                  meta,
+                                  nst,
+                                  nst,
+                                  aux_hidden_states=aux_hidden_states)
+            want = pool_on_host(cpu_pooler, hidden_states, meta, nst, nst)
+            assert len(got) == len(want) == 2
+            for g, w in zip(got, want):
+                torch.testing.assert_close(g, w.float(), rtol=1e-5, atol=1e-5)
+
     def test_get_flax_model_fused_device_mean_pooler_matches_cpu_pooler(
             self, vllm_config, rng, mesh, monkeypatch):
         """get_flax_model must wire DeviceMeanPooler + fused aux_hidden_states
