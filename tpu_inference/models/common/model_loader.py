@@ -336,23 +336,53 @@ def _not_support(*args, **kwargs):
     raise NotImplementedError("The action on this path is not supported yet.")
 
 
+def _get_classifier_hidden_spec(model: Any):
+    """Return optional `(hidden_layers, layer_norm_eps)` for MLP heads."""
+    hidden_layers = (model.classifier_hidden_layers()
+                     if hasattr(model, "classifier_hidden_layers") else ())
+    ln_eps = float(getattr(model, "classifier_layer_norm_eps", 1e-5))
+    return hidden_layers, ln_eps
+
+
 def _build_seq_cls_pooler(pooler_config: Any, jit_model: Any):
     """vLLM `classify` DispatchPooler: mean pooling + the model's head.
 
     This is the CPU (fallback) path; `DeviceSeqClassifier` normally computes
     the same thing on the TPU. The head is a float32 torch copy of the
-    loaded JAX `classifier` (kernel [hidden, L] -> torch weight [L, hidden]).
+    loaded JAX `classifier` (single Linear, or Sequential MLP of
+    Linear -> LayerNorm -> ReLU stages followed by the final Linear).
     """
     from vllm.model_executor.layers.pooler import DispatchPooler
     from vllm.model_executor.layers.pooler.seqwise.methods import MeanPool
 
+    hidden_layers, ln_eps = _get_classifier_hidden_spec(jit_model)
     kernel, bias = jit_model.classifier_params()
     kernel = np.asarray(kernel, dtype=np.float32)
     bias = np.asarray(bias, dtype=np.float32)
-    classifier = torch.nn.Linear(kernel.shape[0], kernel.shape[1])
+    final_lin = torch.nn.Linear(kernel.shape[0], kernel.shape[1])
     with torch.no_grad():
-        classifier.weight.copy_(torch.from_numpy(kernel.T.copy()))
-        classifier.bias.copy_(torch.from_numpy(bias.copy()))
+        final_lin.weight.copy_(torch.from_numpy(kernel.T.copy()))
+        final_lin.bias.copy_(torch.from_numpy(bias.copy()))
+
+    if hidden_layers:
+        modules: list[torch.nn.Module] = []
+        for hk, hb, lw, lb in hidden_layers:
+            hk_np = np.asarray(hk, dtype=np.float32)
+            hb_np = np.asarray(hb, dtype=np.float32)
+            lw_np = np.asarray(lw, dtype=np.float32)
+            lb_np = np.asarray(lb, dtype=np.float32)
+            lin = torch.nn.Linear(hk_np.shape[0], hk_np.shape[1])
+            ln = torch.nn.LayerNorm(hk_np.shape[1], eps=ln_eps)
+            with torch.no_grad():
+                lin.weight.copy_(torch.from_numpy(hk_np.T.copy()))
+                lin.bias.copy_(torch.from_numpy(hb_np.copy()))
+                ln.weight.copy_(torch.from_numpy(lw_np.copy()))
+                ln.bias.copy_(torch.from_numpy(lb_np.copy()))
+            modules.extend([lin, ln, torch.nn.ReLU()])
+        modules.append(final_lin)
+        classifier: torch.nn.Module = torch.nn.Sequential(*modules)
+    else:
+        classifier = final_lin
     classifier.eval()
     # Explicit MeanPool: `supports_device_classifier` models define mean pooling
     # as part of their architecture, whereas vLLM's default for BERT-family
@@ -462,6 +492,8 @@ def get_flax_model(
                         FUSED_POOLING_MAX_REQS, DeviceSeqClassifier,
                         classify_from_seq_lens)
                     kernel, bias = jit_model.classifier_params()
+                    hidden_layers, ln_eps = _get_classifier_hidden_spec(
+                        jit_model)
                     calibrated = (getattr(pooler_config, "logit_mean",
                                           None) is not None
                                   or getattr(pooler_config, "logit_sigma",
@@ -475,6 +507,8 @@ def get_flax_model(
                         if envs.JINA_BERT_FUSED_POOLING else 0,
                         calibrated=calibrated,
                         pooler=pooler,
+                        hidden_layers=hidden_layers,
+                        layer_norm_eps=ln_eps,
                     )
                     fuse_classifier = device_mean_pooler is not None
                 else:
@@ -514,6 +548,7 @@ def get_flax_model(
         if fuse_classifier and not aux_hidden_states:
             # (logits, probs) [fused_max_reqs, num_labels].
             kernel, bias = model.classifier_params()
+            hidden_layers, ln_eps = _get_classifier_hidden_spec(model)
             aux_hidden_states = list(
                 classify_from_seq_lens(
                     hidden_states,
@@ -521,6 +556,8 @@ def get_flax_model(
                     kernel,
                     bias,
                     device_mean_pooler.fused_max_reqs,
+                    hidden_layers=hidden_layers,
+                    layer_norm_eps=ln_eps,
                 ))
         elif not aux_hidden_states:
             # (means, normalized means) [fused_max_reqs, hidden].

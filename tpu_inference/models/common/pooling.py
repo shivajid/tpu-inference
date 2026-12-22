@@ -308,17 +308,45 @@ class DeviceMeanPooler:
             reqs *= 2
 
 
-def classifier_logits_and_probs(
-        means: jax.Array, kernel: jax.Array,
-        bias: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """float32 [R, L] logits and activated scores of a linear head.
+ClassifierHiddenLayer = tuple[jax.Array, jax.Array, jax.Array, jax.Array]
 
-    `kernel` is [hidden, L], `bias` [L]. Applies sigmoid when L == 1
-    (single-label / cross-encoder heads) and softmax otherwise, matching
-    vLLM's `PoolerClassify`. HIGHEST precision keeps the head in true float32
-    on the MXU so scores near a decision threshold match the PyTorch reference.
+
+def _layer_norm_f32(x: jax.Array, weight: jax.Array, bias: jax.Array,
+                    eps: float) -> jax.Array:
+    """Float32 LayerNorm over the trailing axis, matching PyTorch LayerNorm."""
+    mean = jnp.mean(x, axis=-1, keepdims=True)
+    var = jnp.mean(jnp.square(x - mean), axis=-1, keepdims=True)
+    normed = (x - mean) * lax.rsqrt(var + eps)
+    return normed * weight.astype(jnp.float32) + bias.astype(jnp.float32)
+
+
+def classifier_logits_and_probs(
+    means: jax.Array,
+    kernel: jax.Array,
+    bias: jax.Array,
+    hidden_layers: Sequence[ClassifierHiddenLayer] = (),
+    layer_norm_eps: float = 1e-5,
+) -> tuple[jax.Array, jax.Array]:
+    """float32 [R, L] logits and activated scores of a linear or MLP head.
+
+    When `hidden_layers` is non-empty, each `(h_kernel, h_bias, ln_weight,
+    ln_bias)` entry runs `Linear -> LayerNorm(eps=layer_norm_eps) -> ReLU` in
+    float32 before the final linear projection `kernel` [in_dim, L] / `bias`
+    [L]. Applies sigmoid when L == 1 (single-label / cross-encoder heads) and
+    softmax otherwise, matching vLLM's `PoolerClassify`. HIGHEST precision
+    keeps the head in true float32 on the MXU so scores near a decision
+    threshold match the PyTorch reference.
     """
-    logits = lax.dot(means.astype(jnp.float32),
+    x = means.astype(jnp.float32)
+    for h_kernel, h_bias, ln_weight, ln_bias in hidden_layers:
+        x = lax.dot(x,
+                    h_kernel.astype(jnp.float32),
+                    precision=lax.Precision.HIGHEST,
+                    preferred_element_type=jnp.float32)
+        x = x + h_bias.astype(jnp.float32)
+        x = _layer_norm_f32(x, ln_weight, ln_bias, layer_norm_eps)
+        x = jax.nn.relu(x)
+    logits = lax.dot(x,
                      kernel.astype(jnp.float32),
                      precision=lax.Precision.HIGHEST,
                      preferred_element_type=jnp.float32)
@@ -328,11 +356,20 @@ def classifier_logits_and_probs(
     return logits, probs
 
 
-def _segment_classify(hidden: jax.Array, bounds: jax.Array, kernel: jax.Array,
-                      bias: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Per-request (logits, probs) of a linear head on segment means."""
-    return classifier_logits_and_probs(_segment_means(hidden, bounds), kernel,
-                                       bias)
+def _segment_classify(
+    hidden: jax.Array,
+    bounds: jax.Array,
+    kernel: jax.Array,
+    bias: jax.Array,
+    hidden_layers: Sequence[ClassifierHiddenLayer] = (),
+    layer_norm_eps: float = 1e-5,
+) -> tuple[jax.Array, jax.Array]:
+    """Per-request (logits, probs) of a linear or MLP head on segment means."""
+    return classifier_logits_and_probs(_segment_means(hidden, bounds),
+                                       kernel,
+                                       bias,
+                                       hidden_layers=hidden_layers,
+                                       layer_norm_eps=layer_norm_eps)
 
 
 def classify_from_seq_lens(
@@ -341,18 +378,25 @@ def classify_from_seq_lens(
     kernel: jax.Array,
     bias: jax.Array,
     max_reqs: int = FUSED_POOLING_MAX_REQS,
+    hidden_layers: Sequence[ClassifierHiddenLayer] = (),
+    layer_norm_eps: float = 1e-5,
 ) -> tuple[jax.Array, jax.Array]:
     """(logits, probs) [max_reqs, L], fused into the model step's XLA program.
 
     Same role as `mean_pool_from_seq_lens` for the classify task: the mean
-    pooling, head and activation run in the encoder's XLA launch.
+    pooling, head (linear or MLP), and activation run in the encoder's XLA
+    launch.
     """
     means, _ = mean_pool_from_seq_lens(hidden, seq_lens, max_reqs)
-    return classifier_logits_and_probs(means, kernel, bias)
+    return classifier_logits_and_probs(means,
+                                       kernel,
+                                       bias,
+                                       hidden_layers=hidden_layers,
+                                       layer_norm_eps=layer_norm_eps)
 
 
 class DeviceSeqClassifier:
-    """Mean pooling + linear head + activation on the device (`classify` task).
+    """Mean pooling + linear/MLP head + activation on the device (`classify`).
 
     Drop-in for `DeviceMeanPooler` (same `__call__` / `precompile`), selected
     for models with `supports_device_classifier`. Returns, per request, the
@@ -367,23 +411,32 @@ class DeviceSeqClassifier:
                  kernel: jax.Array,
                  bias: jax.Array,
                  max_num_reqs: int,
-                 fused_max_reqs: int = 0):
+                 fused_max_reqs: int = 0,
+                 hidden_layers: Sequence[ClassifierHiddenLayer] = (),
+                 layer_norm_eps: float = 1e-5):
         self.kernel = kernel
         self.bias = bias
+        self.hidden_layers = tuple(hidden_layers)
+        self.layer_norm_eps = float(layer_norm_eps)
         self.max_reqs = min(MAX_DEVICE_POOLING_REQS,
                             _req_bucket(max(max_num_reqs, 1)))
         self.fused_max_reqs = min(max(fused_max_reqs, 0), self.max_reqs)
-        self._classify = jax.jit(_segment_classify)
+        self._classify = jax.jit(_segment_classify,
+                                 static_argnames=("layer_norm_eps", ))
 
     @classmethod
-    def maybe_create(cls,
-                     kernel: jax.Array,
-                     bias: jax.Array,
-                     mesh: Mesh,
-                     max_num_reqs: int,
-                     fused_max_reqs: int = 0,
-                     calibrated: bool = False,
-                     pooler: Any = None) -> Optional["DeviceSeqClassifier"]:
+    def maybe_create(
+        cls,
+        kernel: jax.Array,
+        bias: jax.Array,
+        mesh: Mesh,
+        max_num_reqs: int,
+        fused_max_reqs: int = 0,
+        calibrated: bool = False,
+        pooler: Any = None,
+        hidden_layers: Sequence[ClassifierHiddenLayer] = (),
+        layer_norm_eps: float = 1e-5,
+    ) -> Optional["DeviceSeqClassifier"]:
         if mesh.size != 1:
             logger.warning(
                 "Device classification supports a single-device mesh only "
@@ -413,11 +466,17 @@ class DeviceSeqClassifier:
                     "(got pooler=%r, activation=%r); using vLLM's CPU pooler.",
                     classify, activation)
                 return None
-        obj = cls(kernel, bias, max_num_reqs, fused_max_reqs=fused_max_reqs)
+        obj = cls(kernel,
+                  bias,
+                  max_num_reqs,
+                  fused_max_reqs=fused_max_reqs,
+                  hidden_layers=hidden_layers,
+                  layer_norm_eps=layer_norm_eps)
         logger.info(
             "Mean pooling + classifier head run on the device (up to %d "
-            "requests per step, fused_max_reqs=%d, num_labels=%d).",
-            obj.max_reqs, obj.fused_max_reqs, int(bias.shape[0]))
+            "requests per step, fused_max_reqs=%d, num_labels=%d, "
+            "hidden_layers=%d).", obj.max_reqs, obj.fused_max_reqs,
+            int(bias.shape[0]), len(obj.hidden_layers))
         return obj
 
     def __call__(
@@ -448,8 +507,13 @@ class DeviceSeqClassifier:
             bounds = np.zeros((2, _req_bucket(num_reqs)), np.int32)
             bounds[0, :num_reqs] = ends - lens
             bounds[1, :num_reqs] = ends
-            logits_dev, probs_dev = self._classify(hidden_states, bounds,
-                                                   self.kernel, self.bias)
+            logits_dev, probs_dev = self._classify(
+                hidden_states,
+                bounds,
+                self.kernel,
+                self.bias,
+                self.hidden_layers,
+                layer_norm_eps=self.layer_norm_eps)
 
         # Same rule as vLLM's ClassifierPoolerHead: activation iff
         # bool(use_activation) (the serving layer resolves None to the
@@ -480,5 +544,10 @@ class DeviceSeqClassifier:
                 if reqs > self.fused_max_reqs:
                     bounds = np.zeros((2, reqs), np.int32)
                     jax.block_until_ready(
-                        self._classify(hidden, bounds, self.kernel, self.bias))
+                        self._classify(hidden,
+                                       bounds,
+                                       self.kernel,
+                                       self.bias,
+                                       self.hidden_layers,
+                                       layer_norm_eps=self.layer_norm_eps))
                 reqs *= 2
